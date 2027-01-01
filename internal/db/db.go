@@ -180,6 +180,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	if q.listSessionReadFilesStmt, err = db.PrepareContext(ctx, listSessionReadFiles); err != nil {
 		return nil, fmt.Errorf("error preparing query ListSessionReadFiles: %w", err)
 	}
+	if q.listSessionTreeUnbilledStmt, err = db.PrepareContext(ctx, listSessionTreeUnbilled); err != nil {
+		return nil, fmt.Errorf("error preparing query ListSessionTreeUnbilled: %w", err)
+	}
 	if q.listSessionsStmt, err = db.PrepareContext(ctx, listSessions); err != nil {
 		return nil, fmt.Errorf("error preparing query ListSessions: %w", err)
 	}
@@ -191,6 +194,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.listUserMessagesBySessionStmt, err = db.PrepareContext(ctx, listUserMessagesBySession); err != nil {
 		return nil, fmt.Errorf("error preparing query ListUserMessagesBySession: %w", err)
+	}
+	if q.markSessionBilledStmt, err = db.PrepareContext(ctx, markSessionBilled); err != nil {
+		return nil, fmt.Errorf("error preparing query MarkSessionBilled: %w", err)
 	}
 	if q.maxLedgerSeqStmt, err = db.PrepareContext(ctx, maxLedgerSeq); err != nil {
 		return nil, fmt.Errorf("error preparing query MaxLedgerSeq: %w", err)
@@ -209,6 +215,9 @@ func Prepare(ctx context.Context, db DBTX) (*Queries, error) {
 	}
 	if q.setSessionCheckpointStmt, err = db.PrepareContext(ctx, setSessionCheckpoint); err != nil {
 		return nil, fmt.Errorf("error preparing query SetSessionCheckpoint: %w", err)
+	}
+	if q.setSessionTodosStmt, err = db.PrepareContext(ctx, setSessionTodos); err != nil {
+		return nil, fmt.Errorf("error preparing query SetSessionTodos: %w", err)
 	}
 	if q.updateGoalObjectiveStmt, err = db.PrepareContext(ctx, updateGoalObjective); err != nil {
 		return nil, fmt.Errorf("error preparing query UpdateGoalObjective: %w", err)
@@ -490,6 +499,11 @@ func (q *Queries) Close() error {
 			err = fmt.Errorf("error closing listSessionReadFilesStmt: %w", cerr)
 		}
 	}
+	if q.listSessionTreeUnbilledStmt != nil {
+		if cerr := q.listSessionTreeUnbilledStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing listSessionTreeUnbilledStmt: %w", cerr)
+		}
+	}
 	if q.listSessionsStmt != nil {
 		if cerr := q.listSessionsStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listSessionsStmt: %w", cerr)
@@ -508,6 +522,11 @@ func (q *Queries) Close() error {
 	if q.listUserMessagesBySessionStmt != nil {
 		if cerr := q.listUserMessagesBySessionStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing listUserMessagesBySessionStmt: %w", cerr)
+		}
+	}
+	if q.markSessionBilledStmt != nil {
+		if cerr := q.markSessionBilledStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing markSessionBilledStmt: %w", cerr)
 		}
 	}
 	if q.maxLedgerSeqStmt != nil {
@@ -538,6 +557,11 @@ func (q *Queries) Close() error {
 	if q.setSessionCheckpointStmt != nil {
 		if cerr := q.setSessionCheckpointStmt.Close(); cerr != nil {
 			err = fmt.Errorf("error closing setSessionCheckpointStmt: %w", cerr)
+		}
+	}
+	if q.setSessionTodosStmt != nil {
+		if cerr := q.setSessionTodosStmt.Close(); cerr != nil {
+			err = fmt.Errorf("error closing setSessionTodosStmt: %w", cerr)
 		}
 	}
 	if q.updateGoalObjectiveStmt != nil {
@@ -656,16 +680,19 @@ type Queries struct {
 	listMessagesBySessionFromSummaryStmt *sql.Stmt
 	listNewFilesStmt                     *sql.Stmt
 	listSessionReadFilesStmt             *sql.Stmt
+	listSessionTreeUnbilledStmt          *sql.Stmt
 	listSessionsStmt                     *sql.Stmt
 	listSkillsDisabledStmt               *sql.Stmt
 	listSkillsEnabledStmt                *sql.Stmt
 	listUserMessagesBySessionStmt        *sql.Stmt
+	markSessionBilledStmt                *sql.Stmt
 	maxLedgerSeqStmt                     *sql.Stmt
 	pauseActiveGoalsStmt                 *sql.Stmt
 	recordFileReadStmt                   *sql.Stmt
 	renameSessionStmt                    *sql.Stmt
 	setSessionChannelStmt                *sql.Stmt
 	setSessionCheckpointStmt             *sql.Stmt
+	setSessionTodosStmt                  *sql.Stmt
 	updateGoalObjectiveStmt              *sql.Stmt
 	updateGoalStatusStmt                 *sql.Stmt
 	updateMessageStmt                    *sql.Stmt
@@ -729,16 +756,19 @@ func (q *Queries) WithTx(tx *sql.Tx) *Queries {
 		listMessagesBySessionFromSummaryStmt: q.listMessagesBySessionFromSummaryStmt,
 		listNewFilesStmt:                     q.listNewFilesStmt,
 		listSessionReadFilesStmt:             q.listSessionReadFilesStmt,
+		listSessionTreeUnbilledStmt:          q.listSessionTreeUnbilledStmt,
 		listSessionsStmt:                     q.listSessionsStmt,
 		listSkillsDisabledStmt:               q.listSkillsDisabledStmt,
 		listSkillsEnabledStmt:                q.listSkillsEnabledStmt,
 		listUserMessagesBySessionStmt:        q.listUserMessagesBySessionStmt,
+		markSessionBilledStmt:                q.markSessionBilledStmt,
 		maxLedgerSeqStmt:                     q.maxLedgerSeqStmt,
 		pauseActiveGoalsStmt:                 q.pauseActiveGoalsStmt,
 		recordFileReadStmt:                   q.recordFileReadStmt,
 		renameSessionStmt:                    q.renameSessionStmt,
 		setSessionChannelStmt:                q.setSessionChannelStmt,
 		setSessionCheckpointStmt:             q.setSessionCheckpointStmt,
+		setSessionTodosStmt:                  q.setSessionTodosStmt,
 		updateGoalObjectiveStmt:              q.updateGoalObjectiveStmt,
 		updateGoalStatusStmt:                 q.updateGoalStatusStmt,
 		updateMessageStmt:                    q.updateMessageStmt,

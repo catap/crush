@@ -59,7 +59,7 @@ func TestGoalPillGolden(t *testing.T) {
 	var rows []string
 	for _, status := range []goal.GoalStatus{goal.GoalActive, goal.GoalPaused, goal.GoalComplete} {
 		g := &goal.Goal{Status: status, Objective: "Fix tests\n修正ить all failures before release"}
-		pill := goalPill(g, "●", &sty, 30)
+		pill := goalPill(g, "●", &sty, sty.Pills.Focused, 30)
 		for _, line := range strings.Split(ansi.Strip(pill), "\n") {
 			require.LessOrEqual(t, ansi.StringWidth(line), 30)
 			rows = append(rows, strings.TrimRight(line, " "))
@@ -103,7 +103,6 @@ func TestGoalPlacement(t *testing.T) {
 	t.Parallel()
 	u, now := newTodoSpinnerTestUI(t)
 	u.session.Todos = nil
-	u.todoIsSpinning = false
 	warmCaches(u, false)
 	u.updateLayoutAndSize()
 	u.View()
@@ -128,10 +127,8 @@ func TestGoalPlacement(t *testing.T) {
 		}
 		u.toggleCompactMode()
 		require.Contains(t, ansi.Strip(u.pillsView), "Goal: "+g.Objective)
-		u.togglePillsExpanded()
 		require.Contains(t, ansi.Strip(u.pillsView), string(status)+" · 1m5s · /goal")
 		u.toggleCompactMode()
-		require.False(t, u.pillsExpanded)
 	}
 	g.Objective = "Start\n" + strings.Repeat("界", 100) + " end"
 	u.Update(pubsub.Event[goal.Goal]{Type: pubsub.UpdatedEvent, Payload: g})
@@ -150,7 +147,7 @@ func TestGoalResizeWithQueueAndTodos(t *testing.T) {
 	u, _ := newTodoSpinnerTestUI(t)
 	u.header = newHeader(u.com)
 	warmCaches(u, false)
-	u.promptQueue.SetFetched([]string{"queued"})
+	u.promptQueue.SetFetched(queuedTexts("queued"))
 	u.currentGoal = &goal.Goal{Status: goal.GoalActive, Objective: "Ship release", UpdatedAt: time.Now()}
 	u.focus = uiFocusSidebar
 	resize := func(width int) {
@@ -159,15 +156,20 @@ func TestGoalResizeWithQueueAndTodos(t *testing.T) {
 	}
 	resize(100)
 	require.Equal(t, uiFocusEditor, u.focus)
-	u.togglePillsExpanded()
-	require.Equal(t, pillSectionGoal, u.focusedPillSection)
+	openKind := func() pillKind {
+		panels := u.pillPanels()
+		return panels[u.openPanel(panels)].kind
+	}
+	require.Equal(t, pillGoal, openKind())
+	u.cyclePills()
+	require.Equal(t, pillTodos, openKind())
+	u.cyclePills()
+	require.Equal(t, pillQueue, openKind())
+	u.cyclePills()
+	require.False(t, u.pillsExpanded())
 	resize(140)
-	require.Equal(t, pillSectionTodos, u.focusedPillSection)
-	u.switchPillSection(1)
-	require.Equal(t, pillSectionQueue, u.focusedPillSection)
-	u.switchPillSection(1)
-	require.Equal(t, pillSectionTodos, u.focusedPillSection)
+	require.Equal(t, pillTodos, u.pillPanels()[0].kind, "the goal moves to the sidebar")
+	require.NotContains(t, ansi.Strip(u.pillsView), "Goal")
 	resize(100)
-	u.switchPillSection(-1)
-	require.Equal(t, pillSectionGoal, u.focusedPillSection)
+	require.Equal(t, pillGoal, u.pillPanels()[0].kind)
 }

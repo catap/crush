@@ -144,7 +144,7 @@ func migrateCatwalkV2File(path string, data []byte) []byte {
 	if info, err := os.Stat(path); err == nil {
 		perm = info.Mode().Perm()
 	}
-	if err := atomicWriteFile(path, migrated, perm); err != nil {
+	if err := writeConfigFile(path, migrated, perm); err != nil {
 		slog.Warn("Failed to write migrated config", "path", path, "error", err)
 	} else {
 		slog.Info("Migrated config file to the catwalk v3 model schema", "path", path)
@@ -289,6 +289,8 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 		}
 	}
 
+	cfg.pruneLeftoverMCPs()
+
 	// Validate hooks after all config merging is complete so workspace
 	// hooks also get their matcher regexes compiled.
 	if err := cfg.ValidateHooks(); err != nil {
@@ -329,6 +331,10 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 		assignIfNil(&cfg.Options.TUI.Transparent, true)
 	}
 
+	// Fetching the Hyper catalog below may resolve a $VAR in its API key.
+	envVars, resolver, providerEnv, providerResolver := cfg.resolveEnvironment(workingDir)
+	store.envVars, store.resolver = envVars, resolver
+
 	// Only an empty list is fatal: stale providers beat none.
 	gens := currentProviderGens()
 	initSyncers(cfg)
@@ -345,8 +351,6 @@ func Load(ctx context.Context, workingDir, dataDir string, debug bool) (*ConfigS
 	}
 	store.knownProviders, store.providerGens = providers, gens
 
-	envVars, resolver, providerEnv, providerResolver := cfg.resolveEnvironment(workingDir)
-	store.envVars, store.resolver = envVars, resolver
 	store.configuredFromFile = configuredFromFiles(cfg)
 
 	// Hold writeMu during initial load to prevent configureProviders
@@ -487,7 +491,6 @@ func (c *Config) configureProviders(ctx context.Context, store *ConfigStore, env
 		prepared.Name = p.Name
 		prepared.BaseURL = p.APIEndpoint
 		prepared.APIKey = p.APIKey
-		prepared.APIKeyTemplate = p.APIKey // Store original template for re-resolution
 		prepared.Type = p.Type
 		prepared.Models = p.Models
 		prepared.ExtraHeaders = headers
@@ -559,7 +562,6 @@ func (c *Config) configureProviders(ctx context.Context, store *ConfigStore, env
 		case catwalk.InferenceProvider("hyper"):
 			if apiKey := env.Get("HYPER_API_KEY"); apiKey != "" {
 				prepared.APIKey = apiKey
-				prepared.APIKeyTemplate = apiKey
 			} else {
 				v, err := resolver.ResolveValue(p.APIKey)
 				if v == "" || err != nil {
@@ -936,13 +938,6 @@ func (c *Config) setDefaults(workingDir, dataDir string) {
 	}
 	if c.MCP == nil {
 		c.MCP = make(map[string]MCPConfig)
-	}
-	// Drop orphaned OAuth token entries left behind when a user removes
-	// an MCP from crush.json. See MCPConfig.isOrphanedToken.
-	for name, m := range c.MCP {
-		if m.isOrphanedToken() {
-			delete(c.MCP, name)
-		}
 	}
 	if c.LSP == nil {
 		c.LSP = make(map[string]LSPConfig)
@@ -1574,7 +1569,7 @@ func migrateDisableNotifications() {
 			if !gjson.Get(string(data), "options.notifications").Exists() {
 				updated, err := sjson.Set(string(data), "options.notifications", migratedValue)
 				if err == nil {
-					if err := atomicWriteFile(dataConfig, []byte(updated), 0o600); err != nil {
+					if err := writeConfigFile(dataConfig, []byte(updated), 0o600); err != nil {
 						slog.Warn("Failed to migrate to notifications field", "error", err)
 					} else {
 						slog.Info("Migrated notification settings to notifications field", "value", migratedValue)
@@ -1596,7 +1591,7 @@ func migrateDisableNotifications() {
 		if updated == string(data) {
 			continue
 		}
-		if err := atomicWriteFile(path, []byte(updated), 0o600); err != nil {
+		if err := writeConfigFile(path, []byte(updated), 0o600); err != nil {
 			slog.Warn("Failed to write migrated config", "path", path, "error", err)
 		}
 	}

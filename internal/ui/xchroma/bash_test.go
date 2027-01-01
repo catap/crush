@@ -1,10 +1,12 @@
 package xchroma
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
-	"github.com/alecthomas/chroma/v2"
-	"github.com/alecthomas/chroma/v2/lexers"
+	"github.com/alecthomas/chroma/v3"
+	"github.com/alecthomas/chroma/v3/lexers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,9 +29,9 @@ func TestBashHeredoc(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			for _, lexer := range []chroma.Lexer{lexers.Get("bash"), MatchLexer("script.sh")} {
-				it, err := lexer.Tokenise(nil, "cat "+doc+"\necho 'a' | tail")
+				it, err := lexer.Tokenise("cat " + doc + "\necho 'a' | tail")
 				require.NoError(t, err)
-				tokens := it.Tokens()
+				tokens := slices.Collect(it)
 				require.Contains(t, tokens, chroma.Token{Type: chroma.LiteralString, Value: doc})
 				require.Contains(t, tokens, chroma.Token{Type: chroma.LiteralStringSingle, Value: "'a'"})
 				for _, token := range tokens {
@@ -42,25 +44,40 @@ func TestBashHeredoc(t *testing.T) {
 
 func TestBashShiftIsNotAHeredoc(t *testing.T) {
 	t.Parallel()
-	it, err := lexers.Get("bash").Tokenise(nil, "echo $((1 << n))\necho 2\nn\n")
-	require.NoError(t, err)
-	for _, token := range it.Tokens() {
-		require.NotEqual(t, chroma.LiteralString, token.Type, token.Value)
+	for _, shift := range []string{
+		"echo $((1 << n))", "x=$((\n  1 << n\n))", "echo $((1 << (n)))", "((x = 1 << n))",
+		"for ((i = 1 << n; i; i--)); do :; done", "echo $[1<<n]",
+	} {
+		it, err := lexers.Get("bash").Tokenise(shift + "\necho 2\nn\necho 'a'\n")
+		require.NoError(t, err)
+		tokens := slices.Collect(it)
+		require.Contains(t, tokens, chroma.Token{Type: chroma.LiteralStringSingle, Value: "'a'"}, shift)
+		for _, token := range tokens {
+			require.NotEqual(t, chroma.LiteralString, token.Type, shift)
+		}
 	}
 }
 
 func TestBashHeredocEnds(t *testing.T) {
 	t.Parallel()
 	for name, script := range map[string]string{
-		"still streaming in":  "cat <<EOF\nit's not",
-		"before a subshell's": "x=$(cat <<EOF\nit's\nEOF)\necho 'a'",
+		"still streaming in":                          "cat <<EOF\nit's not",
+		"before a backtick":                           "x=`cat <<EOF\nit's\nEOF`\necho 'a'",
+		"nested parentheses":                          "cat <<EOF > $(dirname $(pwd))/x\nit's\nEOF\necho 'a'",
+		"comment with )) ":                            "cat <<EOF # note (see (a))\nit's\nEOF\necho 'a'",
+		"after a subshell that looks like arithmetic": "x=$((git describe || echo v0) 2>/dev/null)\ncat <<EOF\nit's\nEOF\necho 'a'",
+		"before a subshell's":                         "x=$(cat <<EOF\nit's\nEOF)\necho 'a'",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			it, err := lexers.Get("bash").Tokenise(nil, script)
+			it, err := lexers.Get("bash").Tokenise(script)
 			require.NoError(t, err)
-			for _, token := range it.Tokens() {
+			tokens := slices.Collect(it)
+			for _, token := range tokens {
 				require.NotEqual(t, chroma.Error, token.Type, token.Value)
+			}
+			if strings.Contains(script, "'a'") {
+				require.Contains(t, tokens, chroma.Token{Type: chroma.LiteralStringSingle, Value: "'a'"})
 			}
 		})
 	}

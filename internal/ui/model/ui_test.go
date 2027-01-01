@@ -372,9 +372,12 @@ func newTestUIWithConfig(t *testing.T, cfg *config.Config) *UI {
 
 // testWorkspace is a minimal [workspace.Workspace] stub for unit tests.
 type testWorkspace struct {
-	workspace.Workspace
+	idleWorkspace
 	cfg               *config.Config
 	setMainCalledWith string
+	setMainErr        error
+	permAtSetMain     permission.PermissionMode
+	updateErr         error
 	updateCalls       int
 	agentReady        bool
 	agentBusy         bool
@@ -415,12 +418,13 @@ func (w *testWorkspace) HasLocalFiles() bool { return w.localFiles }
 
 func (w *testWorkspace) AgentSetMain(agentID string) error {
 	w.setMainCalledWith = agentID
-	return nil
+	w.permAtSetMain = w.permMode
+	return w.setMainErr
 }
 
 func (w *testWorkspace) UpdateAgentModel(context.Context) error {
 	w.updateCalls++
-	return nil
+	return w.updateErr
 }
 
 func (w *testWorkspace) PermissionMode() permission.PermissionMode {
@@ -433,6 +437,10 @@ func (w *testWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 
 func (w *testWorkspace) AgentIsReady() bool {
 	return w.agentReady
+}
+
+func (w *testWorkspace) AgentInterrupted(context.Context, string) ([]message.InterruptedWork, error) {
+	return nil, nil
 }
 
 func (w *testWorkspace) AgentIsBusy() bool {
@@ -565,7 +573,6 @@ func applyModeSwitchMsg(u *UI, cmd tea.Cmd) []tea.Cmd {
 	if !ok {
 		return nil
 	}
-	u.modeSwitching = false
 	return u.applyModeSwitch(switched)
 }
 
@@ -904,7 +911,7 @@ func TestSetInputMode_SwitchesToCode(t *testing.T) {
 		mode:     uiInputModePlan,
 		textarea: textarea.New(),
 	}
-	applyModeSwitchMsg(u, u.setInputMode(uiInputModeCode))
+	applyModeSwitchMsg(u, u.setInputMode(modeSwitch{mode: uiInputModeCode}))
 	require.Equal(t, uiInputModeCode, u.mode)
 	require.Equal(t, config.AgentCoder, ws.setMainCalledWith)
 }
@@ -918,7 +925,7 @@ func TestSetInputMode_SwitchesToPlan(t *testing.T) {
 		mode:     uiInputModeCode,
 		textarea: textarea.New(),
 	}
-	applyModeSwitchMsg(u, u.setInputMode(uiInputModePlan))
+	applyModeSwitchMsg(u, u.setInputMode(modeSwitch{mode: uiInputModePlan}))
 	require.Equal(t, uiInputModePlan, u.mode)
 	require.Equal(t, config.AgentPlan, ws.setMainCalledWith)
 }
@@ -934,24 +941,62 @@ func TestToggleInputMode_BlockedWhileAgentBusy(t *testing.T) {
 
 	msg := u.toggleInputMode()()
 	require.Equal(t, uiInputModePlan, u.mode, "mode must not change while the agent is busy")
+	require.Equal(t, permission.PermissionModeNormal, ws.permMode, "the busy block must not half-apply YOLO")
 	require.Empty(t, ws.setMainCalledWith)
 	info, ok := msg.(util.InfoMsg)
 	require.True(t, ok)
 	require.Equal(t, util.InfoTypeWarn, info.Type)
 }
 
+func TestToggleInputMode_YoloToCodeAllowedWhileAgentBusy(t *testing.T) {
+	t.Parallel()
+	u, ws := newPlanUI(t, "sess-1")
+	u.mode = uiInputModeCode
+	seedYolo(u, ws, true)
+	ws.agentReady = true
+	ws.agentBusy = true
+	// isAgentBusy reads the memoized cache, so seed it with the same value
+	// the workspace stub reports.
+	u.agentBusyCache.set(true)
+
+	msg := u.toggleInputMode()()
+	// Only the permission mode changes, so there is no agent switch.
+	_, isSwitched := msg.(modeSwitchedMsg)
+	require.False(t, isSwitched)
+	require.Equal(t, uiInputModeCode, u.mode)
+	require.Equal(t, permission.PermissionModeNormal, ws.permMode)
+	require.Empty(t, ws.setMainCalledWith, "no agent switch may happen while busy")
+	info, ok := msg.(util.InfoMsg)
+	require.True(t, ok)
+	require.Equal(t, util.InfoTypeCode, info.Type)
+}
+
+func TestToggleInputModeBlockedWhileSwitching(t *testing.T) {
+	t.Parallel()
+	u, ws := newPlanUI(t, "sess-1")
+	u.mode = uiInputModeCode
+	seedYolo(u, ws, true)
+	u.modeSwitching = true
+
+	info := u.toggleInputMode()().(util.InfoMsg)
+	require.Equal(t, util.InfoTypeInfo, info.Type, "a switch in flight is news, not a busy warning")
+	require.Equal(t, uiInputModeCode, u.mode)
+	require.Equal(t, permission.PermissionModeYolo, ws.permMode, "nothing changes under a switch in flight")
+	require.Empty(t, ws.setMainCalledWith)
+}
+
 func TestSetInputMode_TracksModeSwitching(t *testing.T) {
 	t.Parallel()
 	u, _ := newPlanUI(t, "sess-1")
 
-	cmd := u.setInputMode(uiInputModeCode)
+	cmd := u.setInputMode(modeSwitch{mode: uiInputModeCode})
 	require.True(t, u.modeSwitching, "flag must be set until the async model update completes")
 
 	msg, ok := cmd().(modeSwitchedMsg)
 	require.True(t, ok)
 	require.NoError(t, msg.err)
 	require.Equal(t, uiInputModeCode, msg.mode)
-	require.Equal(t, permission.PermissionModeNormal, msg.perm)
+	require.Nil(t, msg.perm)
 }
 
 func TestHandlePlanHandoff_SetsPendingPlan(t *testing.T) {
@@ -1123,7 +1168,7 @@ func TestBusyProbeDoesNotOverrideLocalModeSwitch(t *testing.T) {
 		model: workspace.AgentModel{Agent: config.AgentCoder},
 	}
 
-	cmd := u.setInputMode(uiInputModePlan)
+	cmd := u.setInputMode(modeSwitch{mode: uiInputModePlan})
 	probeMainAgent(u, config.AgentPlan)
 	require.Equal(t, uiInputModeCode, u.mode, "the switch in flight owns the mode")
 
@@ -1155,16 +1200,23 @@ func TestPlanHandoffExplicitPermissionMode(t *testing.T) {
 	t.Parallel()
 	for _, yolo := range []bool{false, true} {
 		u, ws := newPlanUI(t, "sess-1")
+		ws.agentReady = true
 		seedYolo(u, ws, !yolo)
 		u.openPlanHandoff()
 		inline := u.activeInline.(*dialog.PlanHandoffInline)
-		cmd := inline.OnConfirm(yolo)
+		cmds := applyModeSwitchMsg(u, inline.OnConfirm(yolo))
 		require.Equal(t, yolo, ws.permMode != permission.PermissionModeNormal)
 		require.Empty(t, ws.runPrompts, "wait for the coder model to finish switching")
-		switched := cmd().(modeSwitchedMsg)
-		require.Equal(t, yolo, ws.permMode != permission.PermissionModeNormal)
-		require.NoError(t, switched.err)
-		require.Equal(t, "sess-1", switched.continueSessionID)
+		for _, cmd := range cmds {
+			if batch, ok := cmd().(tea.BatchMsg); ok {
+				for _, c := range batch {
+					if c != nil {
+						c()
+					}
+				}
+			}
+		}
+		require.Equal(t, []string{"Implement the plan."}, ws.runPrompts)
 	}
 }
 

@@ -97,6 +97,9 @@ type ClientWorkspace struct {
 	// minted.
 	subStarted atomic.Bool
 	subDone    chan struct{}
+	// attached is closed once the first subscription has gone through, or
+	// the workspace is shut down.
+	attached chan struct{}
 
 	// herdrClient reports agent state to herdr when running inside
 	// a herdr-managed pane. Nil when not in a herdr environment.
@@ -187,6 +190,7 @@ func NewClientWorkspace(c *client.Client, ws proto.Workspace, opts ...ClientWork
 		subCtx:        subCtx,
 		subCancel:     subCancel,
 		subDone:       make(chan struct{}),
+		attached:      make(chan struct{}),
 		herdrClient:   herdr.Init(),
 		terminals:     terminal.NewService(),
 		terminalCalls: csync.NewMap[string, context.CancelFunc](),
@@ -259,6 +263,17 @@ func (w *ClientWorkspace) ID() string {
 // it does not offer to host the agent's interactive terminals.
 func (w *ClientWorkspace) Watch(send func(tea.Msg)) {
 	w.runSubscription(send)
+}
+
+// AwaitWatch waits until a started [ClientWorkspace.Watch] gets the events
+// published from now on, however many tries that takes.
+func (w *ClientWorkspace) AwaitWatch(ctx context.Context) error {
+	select {
+	case <-w.attached:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // -- Sessions --
@@ -556,7 +571,11 @@ func (w *ClientWorkspace) AgentRunningBackgroundJobs(sessionID string) int {
 	return count
 }
 
-func (w *ClientWorkspace) AgentQueuedPromptsList(sessionID string) []string {
+func (w *ClientWorkspace) AgentInterrupted(ctx context.Context, sessionID string) ([]message.InterruptedWork, error) {
+	return w.client.GetAgentSessionInterrupted(ctx, w.workspaceID(), sessionID)
+}
+
+func (w *ClientWorkspace) AgentQueuedPromptsList(sessionID string) []message.QueuedPrompt {
 	prompts, err := w.client.GetAgentSessionQueuedPromptsList(context.Background(), w.workspaceID(), sessionID)
 	if err != nil {
 		return nil
@@ -731,8 +750,8 @@ func (w *ClientWorkspace) PermissionSetMode(mode permission.PermissionMode) {
 	err := w.client.SetPermissionMode(context.Background(), w.workspaceID(), want)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.unsentMode = ""
 	if err == nil {
+		w.unsentMode = ""
 		return // The server's event updates the cached mode.
 	}
 	slog.Error("Failed to set permission mode", "mode", want, "error", err)
@@ -1516,6 +1535,8 @@ var recoveryCreateTimeout = 30 * time.Second
 func (w *ClientWorkspace) runSubscription(send func(tea.Msg)) {
 	w.subStarted.Store(true)
 	defer close(w.subDone)
+	attach := sync.OnceFunc(func() { close(w.attached) })
+	defer attach()
 
 	backoff := sseReconnectInitialBackoff
 	degraded := false
@@ -1588,6 +1609,7 @@ func (w *ClientWorkspace) runSubscription(send func(tea.Msg)) {
 			continue
 		}
 
+		attach()
 		if !w.everySession {
 			w.reportCurrentSession()
 		}
@@ -2169,6 +2191,7 @@ func protoToTodos(todos []proto.Todo) []session.Todo {
 			Content:    t.Content,
 			Status:     session.TodoStatus(t.Status),
 			ActiveForm: t.ActiveForm,
+			Blocked:    t.Blocked,
 		}
 	}
 	return out
@@ -2208,7 +2231,7 @@ func protoToMessage(m proto.Message) message.Message {
 	for _, p := range m.Parts {
 		switch v := p.(type) {
 		case proto.TextContent:
-			msg.Parts = append(msg.Parts, message.TextContent{Text: v.Text, Hidden: v.Hidden})
+			msg.Parts = append(msg.Parts, message.TextContent{Text: v.Text, Hidden: v.Hidden, Recovery: v.Recovery})
 		case proto.ReasoningContent:
 			msg.Parts = append(msg.Parts, message.ReasoningContent{
 				Thinking:   v.Thinking,
